@@ -17,6 +17,8 @@ app.add_middleware(
     allow_origins=[
         "https://drop24pl.web.app",
         "https://drop24pl.firebaseapp.com",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
         "http://localhost:5173",
         "http://127.0.0.1:5173",
         "http://localhost:4173",
