@@ -1,0 +1,178 @@
+import html
+import ipaddress
+import json
+import re
+import socket
+from urllib.parse import quote, urlparse
+
+from bs4 import BeautifulSoup
+from curl_cffi import requests as cureq
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+
+app = FastAPI(title="Drop24 Preview API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "[https://drop24pl.web.app](https://drop24pl.web.app)",
+        "[https://drop24pl.firebaseapp.com](https://drop24pl.firebaseapp.com)",
+        "http://localhost:5173",
+        "[http://127.0.0.1:5173](http://127.0.0.1:5173)",
+        "http://localhost:4173",
+    ],
+    allow_methods=["GET"],
+    allow_headers=["*"],
+)
+
+PEPPER_HOSTS = (
+    "pepper.pl",
+    "hotukdeals.com",
+    "mydealz.de",
+    "dealabs.com",
+    "chollometro.com",
+    "pepper.it",
+)
+
+BAD_IMG_MARKERS = (
+    "logo", "christmas", "holiday", "banner", "avatar", "icon",
+    "favicon", "assets/", "/default/", "placeholder", "1x1",
+)
+
+
+def is_safe_public_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return False
+        infos = socket.getaddrinfo(parsed.hostname, None)
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0])
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def is_pepper_host(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == h or host.endswith("." + h) for h in PEPPER_HOSTS)
+
+
+def is_valid_pepper_image(img_url: str) -> bool:
+    if not img_url or not img_url.startswith(("http://", "https://")):
+        return False
+    low = img_url.lower()
+    if "/threads/raw/" not in low:
+        return False
+    return not any(bad in low for bad in BAD_IMG_MARKERS)
+
+
+def format_pepper_image(img_url: str) -> str:
+    url = re.sub(r"/re/\d+x\d+/qt/\d+/", "/re/768x768/qt/75/", img_url, flags=re.IGNORECASE)
+    url = re.sub(r"_(?:150x150|200x200|300x300)(\.(?:jpg|jpeg|png|webp))", r"_768x768\1", url, flags=re.IGNORECASE)
+    if "wsrv.nl" not in url.lower():
+        url = f"[https://wsrv.nl/?url=](https://wsrv.nl/?url=){quote(url, safe='')}&w=800&q=85&withoutEnlargement"
+    return url
+
+
+def extract_pepper_image(soup: BeautifulSoup) -> str | None:
+    for attr, key in (("property", "og:image"), ("name", "twitter:image")):
+        tag = soup.find("meta", attrs={attr: key})
+        if tag and tag.get("content"):
+            cand = html.unescape(tag["content"].strip())
+            if is_valid_pepper_image(cand):
+                return format_pepper_image(cand)
+
+    for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        try:
+            data = json.loads(script.string or "")
+            items = data if isinstance(data, list) else [data]
+            for item in items:
+                img = item.get("image") if isinstance(item, dict) else None
+                if isinstance(img, list) and img:
+                    img = img[0]
+                if isinstance(img, dict):
+                    img = img.get("url")
+                if isinstance(img, str) and is_valid_pepper_image(img):
+                    return format_pepper_image(img)
+        except Exception:
+            continue
+
+    for tag in soup.find_all(["img", "source"]):
+        for attr in ("src", "data-src", "srcset"):
+            val = tag.get(attr)
+            if not val:
+                continue
+            for part in str(val).split(","):
+                cand = html.unescape(part.strip().split(" ")[0])
+                if is_valid_pepper_image(cand):
+                    return format_pepper_image(cand)
+
+    return None
+
+
+@app.get("/")
+def health():
+    return {"status": "ok", "usage": "/preview?url=https://..."}
+
+
+@app.get("/preview")
+def get_preview(url: str = Query(..., min_length=8, max_length=2048)):
+    target = url.strip()
+    if not target.startswith(("http://", "https://")):
+        target = "https://" + target
+
+    if not is_safe_public_url(target):
+        raise HTTPException(status_code=400, detail="Invalid or disallowed URL")
+
+    headers = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "pl-PL,pl;q=0.9,en;q=0.8",
+    }
+
+    try:
+        resp = cureq.get(
+            target,
+            impersonate="chrome124",
+            headers=headers,
+            allow_redirects=True,
+            timeout=12,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Fetch error: {e}")
+
+    final_url = str(resp.url)
+    soup = BeautifulSoup(resp.text[:300_000], "html.parser")
+
+    def meta(prop_or_name: str) -> str:
+        tag = soup.find("meta", attrs={"property": prop_or_name}) or soup.find("meta", attrs={"name": prop_or_name})
+        return html.unescape(tag["content"].strip()) if tag and tag.get("content") else ""
+
+    title = meta("og:title") or meta("twitter:title")
+    if not title and soup.title and soup.title.string:
+        title = html.unescape(soup.title.string.strip())
+    if title.lower().startswith(("just a moment", "attention required", "access denied")):
+        title = ""
+
+    description = meta("og:description") or meta("description")
+
+    if is_pepper_host(final_url) or is_pepper_host(target):
+        image_url = extract_pepper_image(soup)
+    else:
+        raw_img = meta("og:image") or meta("twitter:image")
+        if raw_img.startswith("//"):
+            raw_img = "https:" + raw_img
+        if "/cdn-cgi/image/" in raw_img:
+            m = re.search(r"/cdn-cgi/image/[^/]+/(https?://.+)$", raw_img)
+            if m:
+                raw_img = m.group(1)
+        image_url = raw_img if raw_img.startswith(("http://", "https://")) else None
+
+    return {
+        "resolvedUrl": final_url,
+        "title": title[:290],
+        "description": description[:260],
+        "imageUrl": image_url,
+    }
