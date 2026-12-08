@@ -15,24 +15,26 @@ app = FastAPI(title="Drop24 Preview API")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-        "[https://drop24pl.web.app](https://drop24pl.web.app)",
-        "[https://drop24pl.firebaseapp.com](https://drop24pl.firebaseapp.com)",
+        "https://drop24pl.web.app",
+        "https://drop24pl.firebaseapp.com",
         "http://localhost:5173",
-        "[http://127.0.0.1:5173](http://127.0.0.1:5173)",
+        "http://127.0.0.1:5173",
         "http://localhost:4173",
     ],
     allow_methods=["GET"],
     allow_headers=["*"],
 )
 
-PEPPER_HOSTS = (
-    "pepper.pl",
-    "hotukdeals.com",
-    "mydealz.de",
-    "dealabs.com",
-    "chollometro.com",
-    "pepper.it",
-)
+PEPPER_DEAL_PATH = {
+    "pepper.pl": "promocje",
+    "hotukdeals.com": "deals",
+    "mydealz.de": "deals",
+    "dealabs.com": "bons-plans",
+    "chollometro.com": "ofertas",
+    "pepper.it": "offerte",
+}
+
+PEPPER_HOSTS = tuple(PEPPER_DEAL_PATH.keys())
 
 BAD_IMG_MARKERS = (
     "logo", "christmas", "holiday", "banner", "avatar", "icon",
@@ -55,9 +57,25 @@ def is_safe_public_url(url: str) -> bool:
         return False
 
 
-def is_pepper_host(url: str) -> bool:
+def get_pepper_base_host(url: str) -> str | None:
     host = (urlparse(url).hostname or "").lower()
-    return any(host == h or host.endswith("." + h) for h in PEPPER_HOSTS)
+    for base in PEPPER_HOSTS:
+        if host == base or host.endswith("." + base):
+            return base
+    return None
+
+
+def rewrite_pepper_share_url(url: str) -> str:
+    """Zamienia mobilne deeplinki /share-deal/<id> na bezpośredni webowy URL oferty."""
+    base = get_pepper_base_host(url)
+    if not base:
+        return url
+    match = re.search(r"/(?:share-deal|share-deal-from-app)/(\d+)", url, flags=re.IGNORECASE)
+    if not match:
+        return url
+    deal_id = match.group(1)
+    section = PEPPER_DEAL_PATH[base]
+    return f"https://www.{base}/{section}/d-{deal_id}"
 
 
 def is_valid_pepper_image(img_url: str) -> bool:
@@ -73,11 +91,11 @@ def format_pepper_image(img_url: str) -> str:
     url = re.sub(r"/re/\d+x\d+/qt/\d+/", "/re/768x768/qt/75/", img_url, flags=re.IGNORECASE)
     url = re.sub(r"_(?:150x150|200x200|300x300)(\.(?:jpg|jpeg|png|webp))", r"_768x768\1", url, flags=re.IGNORECASE)
     if "wsrv.nl" not in url.lower():
-        url = f"[https://wsrv.nl/?url=](https://wsrv.nl/?url=){quote(url, safe='')}&w=800&q=85&withoutEnlargement"
+        url = f"https://wsrv.nl/?url={quote(url, safe='')}&w=800&q=85&withoutEnlargement"
     return url
 
 
-def extract_pepper_image(soup: BeautifulSoup) -> str | None:
+def extract_pepper_image(soup: BeautifulSoup, raw_html: str) -> str | None:
     for attr, key in (("property", "og:image"), ("name", "twitter:image")):
         tag = soup.find("meta", attrs={attr: key})
         if tag and tag.get("content"):
@@ -110,6 +128,13 @@ def extract_pepper_image(soup: BeautifulSoup) -> str | None:
                 if is_valid_pepper_image(cand):
                     return format_pepper_image(cand)
 
+    # Awaryjne wyszukanie URL zdjęcia osadzonego w JSON/atrybutach strony
+    unescaped = raw_html.replace("\\/", "/")
+    for cand in re.findall(r"https://[^\"'\\s<>]+/threads/raw/[^\"'\\s<>]+", unescaped):
+        cand = html.unescape(cand.rstrip(",);"))
+        if is_valid_pepper_image(cand):
+            return format_pepper_image(cand)
+
     return None
 
 
@@ -127,14 +152,22 @@ def get_preview(url: str = Query(..., min_length=8, max_length=2048)):
     if not is_safe_public_url(target):
         raise HTTPException(status_code=400, detail="Invalid or disallowed URL")
 
+    fetch_target = rewrite_pepper_share_url(target)
+
     headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        ),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "pl-PL,pl;q=0.9,en;q=0.8",
+        "Sec-CH-UA-Mobile": "?0",
+        "Sec-CH-UA-Platform": '"Windows"',
     }
 
     try:
         resp = cureq.get(
-            target,
+            fetch_target,
             impersonate="chrome124",
             headers=headers,
             allow_redirects=True,
@@ -144,7 +177,8 @@ def get_preview(url: str = Query(..., min_length=8, max_length=2048)):
         raise HTTPException(status_code=502, detail=f"Fetch error: {e}")
 
     final_url = str(resp.url)
-    soup = BeautifulSoup(resp.text[:300_000], "html.parser")
+    raw_html = resp.text[:400_000]
+    soup = BeautifulSoup(raw_html, "html.parser")
 
     def meta(prop_or_name: str) -> str:
         tag = soup.find("meta", attrs={"property": prop_or_name}) or soup.find("meta", attrs={"name": prop_or_name})
@@ -158,8 +192,8 @@ def get_preview(url: str = Query(..., min_length=8, max_length=2048)):
 
     description = meta("og:description") or meta("description")
 
-    if is_pepper_host(final_url) or is_pepper_host(target):
-        image_url = extract_pepper_image(soup)
+    if get_pepper_base_host(final_url) or get_pepper_base_host(target):
+        image_url = extract_pepper_image(soup, raw_html)
     else:
         raw_img = meta("og:image") or meta("twitter:image")
         if raw_img.startswith("//"):
@@ -175,4 +209,5 @@ def get_preview(url: str = Query(..., min_length=8, max_length=2048)):
         "title": title[:290],
         "description": description[:260],
         "imageUrl": image_url,
+        "httpStatus": resp.status_code,
     }
